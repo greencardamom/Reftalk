@@ -1166,7 +1166,15 @@ function batchstamps(article, first, last, stamp,   i, j, n, q, jsonin, jsona, i
 #
 # batchcontent() - talk page wikitext for the articles that passed the timestamp filter
 #
-function batchcontent(article, first, last, stamp, content,   i, j, n, q, jsonin, nc, parts, k, t, rest, raw, ls, want, nw) {
+#  A response is capped at 12 MiB: measured 2026-12-16, 500 featured articles in one request
+#  returned content for 172. The pages past the cap arrive without "content", and the
+#  response carries "continue". The same request is sent again with those values until no
+#  "continue" remains.
+#
+#  A title that never receives content is left out of content[], so the caller logs it.
+#  Before this, such a title got "" and was skipped as a page with no <ref>.
+#
+function batchcontent(article, first, last, stamp, content,   i, j, n, q, url, cont, jsonin, t, ls, want, nw) {
 
   delete content
 
@@ -1190,31 +1198,81 @@ function batchcontent(article, first, last, stamp, content,   i, j, n, q, jsonin
     }
     if (n == 0) continue
 
-    jsonin = apiget(G["apiurl"] "action=query&prop=revisions&rvprop=content&rvslots=main&titles=" q "&format=json&formatversion=2&maxlag=" G["maxlag"])
-    if (empty(jsonin)) continue
+    url = G["apiurl"] "action=query&prop=revisions&rvprop=content&rvslots=main&titles=" q "&format=json&formatversion=2&maxlag=" G["maxlag"]
+    cont = ""
 
-    # split() on the title key bounds each element to one page: a literal "title":" in
-    # wikitext arrives escaped as \"title\":\" and cannot be mistaken for structure
-    nc = split(jsonin, parts, /"title":"/)
+    while (1) {
 
-    for (k = 2; k <= nc; k++) {
+      jsonin = apiget(url cont)
+      if (empty(jsonin)) break
 
-      if (! match(parts[k], /^(\\.|[^"\\])*"/)) continue
-      t = jsonunesc(substr(parts[k], 1, RLENGTH - 1))
-      rest = substr(parts[k], RLENGTH + 1)
+      # A part that adds no page means the API makes no progress. Stop, and do not loop
+      if (contentpart(jsonin, content) == 0) break
 
-      # "contentmodel" and "contentformat" precede it but do not match "content":"
-      if (! match(rest, /"content":"(\\.|[^"\\])*"/)) {
-        content[t] = ""
-        continue
-      }
-
-      raw = substr(rest, RSTART + 11, RLENGTH - 12)
-      if (index(raw, "<ref") == 0)
-        content[t] = ""
-      else
-        content[t] = jsonunesc(raw)
+      cont = apicontinue(jsonin)
+      if (empty(cont)) break
     }
   }
+}
+
+#
+# contentpart() - add the pages of one API response that carry wikitext to content[]
+#
+#  Returns the number of pages added. A page without "content" is past the size cap, or an
+#  earlier part delivered it. Either way it is left alone.
+#
+function contentpart(jsonin, content,   nc, parts, k, t, rest, raw, added) {
+
+  added = 0
+
+  # split() on the title key bounds each element to one page: a literal "title":" in
+  # wikitext arrives escaped as \"title\":\" and cannot be mistaken for structure
+  nc = split(jsonin, parts, /"title":"/)
+
+  for (k = 2; k <= nc; k++) {
+
+    if (! match(parts[k], /^(\\.|[^"\\])*"/)) continue
+    t = jsonunesc(substr(parts[k], 1, RLENGTH - 1))
+    rest = substr(parts[k], RLENGTH + 1)
+
+    # "contentmodel" and "contentformat" precede it but do not match "content":"
+    if (! match(rest, /"content":"(\\.|[^"\\])*"/)) continue
+    if (t in content) continue
+
+    raw = substr(rest, RSTART + 11, RLENGTH - 12)
+    if (index(raw, "<ref") == 0)
+      content[t] = ""
+    else
+      content[t] = jsonunesc(raw)
+
+    added++
+  }
+
+  return added
+}
+
+#
+# apicontinue() - the "continue" object of an API response, as URL parameters
+#
+#  Returns "&rvcontinue=..&continue=.." or "" when the response is complete. The object
+#  cannot be confused with wikitext: an unescaped "continue":{ cannot occur inside a JSON
+#  string.
+#
+function apicontinue(jsonin,   obj, pair, p, out) {
+
+  if (! match(jsonin, /"continue":\{[^}]*\}/))
+    return ""
+
+  obj = substr(jsonin, RSTART + 12, RLENGTH - 13)
+  out = ""
+
+  while (match(obj, /"[^"]*":"[^"]*"/)) {
+    pair = substr(obj, RSTART + 1, RLENGTH - 2)
+    obj = substr(obj, RSTART + RLENGTH)
+    p = index(pair, "\":\"")
+    out = out "&" substr(pair, 1, p - 1) "=" urlencodeawk(substr(pair, p + 3), "rawphp")
+  }
+
+  return out
 }
 
